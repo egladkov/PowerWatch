@@ -15,7 +15,7 @@
 - **Учёт часового пояса (`TIMEZONE`):** все даты и время в уведомлениях форматируются в заданном часовом поясе (по умолчанию `Europe/Moscow`).
 - **Доступ по ссылке и работа в группах:** любой пользователь или групповой чат, запустивший бота (`/start` или добавление в чат), подписывается на уведомления и может запрашивать `/status`; команда `/stop` (или блокировка/удаление бота) отключает уведомления.
 - **Атомарное хранение истории (`state.json`):** текущее состояние, временные метки отключений/восстановлений и списки подписчиков сохраняются через временный файл и `os.replace`. Поддерживается обратная совместимость со старым форматом (`subscribers` автоматически переносится в `max_subscribers`).
-- **HTTP Health Check (`GET /health`):** встроенный сервер `aiohttp`, возвращающий `200 OK` для корректной работы на **Timeweb Cloud App Platform** и в Docker.
+- **HTTP Health Check (`GET /health`):** встроенный локальный сервер `aiohttp`, возвращающий `200 OK` для проверки состояния контейнера в Docker (`HEALTHCHECK`).
 
 ## Структура проекта
 
@@ -72,7 +72,8 @@ PowerWatch/
 | `CHECK_TIMEOUT` | Нет | `7` | Таймаут TCP-соединения в секундах |
 | `FAIL_THRESHOLD` | Нет | `2` | Количество неудачных попыток подряд для перехода в «Тревогу» |
 | `TIMEZONE` | Нет | `Europe/Moscow` | Часовой пояс IANA для отображения времени |
-| `PORT` / `HEALTH_PORT` | Нет | `8080` | Порт HTTP-сервера для эндпоинта `/health` |
+| `HEALTH_HOST` | Нет | `127.0.0.1` | Адрес привязки локального HTTP-сервера `/health` |
+| `HEALTH_PORT` | Нет | `8080` | Порт HTTP-сервера для эндпоинта `/health` |
 | `STATE_FILE` | Нет | `state.json` | Путь к JSON-файлу состояния |
 
 ## Локальный запуск и тесты
@@ -146,13 +147,48 @@ docker compose logs -f powerwatch
 git pull && docker compose up -d --build
 ```
 
-## Развёртывание на Timeweb Cloud App Platform
+## Запуск на VPS без Docker (systemd)
 
-1. Загрузите репозиторий в Git (убедитесь, что `.env` и `state.json` не попали в репозиторий).
-2. В панели Timeweb Cloud создайте приложение на **App Platform** (Python 3.11+) из вашего Git-репозитория.
-3. Команда запуска: `python bot.py`.
-4. В разделе **«Переменные окружения»** добавьте `TELEGRAM_BOT_TOKEN` и/или `MAX_BOT_TOKEN`, `CAMERA_HOST`, `CAMERA_PORT` и при необходимости опциональные параметры (`TELEGRAM_OWNER_CHAT_ID`, `MAX_OWNER_CHAT_ID`, `TIMEZONE`, `CHECK_INTERVAL`, `FAIL_THRESHOLD`).
-5. В разделе **«Расширенные настройки» → «Путь проверки состояния»** укажите `/health`.
+Если вы запускаете бота напрямую на Linux VPS без Docker:
+
+1. Клонируйте репозиторий, создайте виртуальное окружение и файл `.env`:
+
+```bash
+git clone https://github.com/egladkov/PowerWatch.git /opt/powerwatch
+cd /opt/powerwatch
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env
+nano .env
+```
+
+2. Создайте unit-файл `/etc/systemd/system/powerwatch.service`:
+
+```ini
+[Unit]
+Description=PowerWatch Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/powerwatch
+EnvironmentFile=/opt/powerwatch/.env
+ExecStart=/opt/powerwatch/.venv/bin/python /opt/powerwatch/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+3. Включите и запустите сервис:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now powerwatch
+sudo journalctl -u powerwatch -f
+```
 
 ---
 

@@ -80,7 +80,7 @@ def _clear_bot_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "CHECK_TIMEOUT",
         "FAIL_THRESHOLD",
         "TIMEZONE",
-        "PORT",
+        "HEALTH_HOST",
         "HEALTH_PORT",
         "STATE_FILE",
     ):
@@ -109,7 +109,14 @@ class TestConfig:
         assert cfg.check_timeout == 7.0
         assert cfg.fail_threshold == 2
         assert cfg.timezone == ZoneInfo("Europe/Moscow")
+        assert cfg.health_host == "127.0.0.1"
         assert cfg.health_port == 8080
+
+        monkeypatch.setenv("HEALTH_HOST", "0.0.0.0")
+        monkeypatch.setenv("HEALTH_PORT", "9090")
+        custom_health_cfg = pw.Config.from_env()
+        assert custom_health_cfg.health_host == "0.0.0.0"
+        assert custom_health_cfg.health_port == 9090
 
     def test_from_env_telegram_only_and_both_platforms(
         self, monkeypatch: pytest.MonkeyPatch

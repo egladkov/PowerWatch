@@ -95,6 +95,7 @@ class Config:
     check_timeout: float = 7.0
     fail_threshold: int = 2
     timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo("Europe/Moscow"))
+    health_host: str = "127.0.0.1"
     health_port: int = 8080
     state_file: Path = Path("state.json")
 
@@ -145,17 +146,11 @@ class Config:
         except ZoneInfoNotFoundError as exc:
             raise ValueError(f"Неизвестный часовой пояс TIMEZONE: {tz_name!r}") from exc
 
-        port_raw = os.environ.get("PORT", "").strip() or os.environ.get("HEALTH_PORT", "").strip()
-        if port_raw:
-            try:
-                health_port = int(port_raw)
-            except ValueError as exc:
-                raise ValueError(f"PORT должен быть целым числом, получено: {port_raw!r}") from exc
-        else:
-            health_port = 8080
-
+        health_host = os.environ.get("HEALTH_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        health_port = _parse_int_env("HEALTH_PORT", default=8080, required=False)
+        assert health_port is not None
         if not 1 <= health_port <= 65535:
-            raise ValueError(f"PORT должен быть в диапазоне 1..65535, получено: {health_port}")
+            raise ValueError(f"HEALTH_PORT должен быть в диапазоне 1..65535, получено: {health_port}")
 
         state_file_raw = os.environ.get("STATE_FILE", "state.json").strip() or "state.json"
 
@@ -170,6 +165,7 @@ class Config:
             check_timeout=check_timeout,
             fail_threshold=fail_threshold,
             timezone=tz,
+            health_host=health_host,
             health_port=health_port,
             state_file=Path(state_file_raw),
         )
@@ -985,9 +981,9 @@ async def run_bot(config: Config) -> None:
     health_app = create_health_app()
     runner = web.AppRunner(health_app)
     await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=config.health_port)
+    site = web.TCPSite(runner, host=config.health_host, port=config.health_port)
     await site.start()
-    logger.info("HTTP health-check сервер запущен на 0.0.0.0:%d/health", config.health_port)
+    logger.info("HTTP health-check сервер запущен на %s:%d/health", config.health_host, config.health_port)
 
     max_bot: Bot | None = Bot(token=config.max_bot_token) if config.max_bot_token else None
     tg_bot: TelegramBot | None = (
