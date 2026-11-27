@@ -7,7 +7,7 @@ import os
 import signal
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import aiohttp
 from aiohttp import web
 from maxapi import Bot, Dispatcher
 from maxapi.filters.command import Command, CommandStart
@@ -30,6 +31,7 @@ from maxapi.types import (
 
 logger = logging.getLogger("power_watch")
 
+Platform = Literal["max", "telegram"]
 StateLiteral = Literal["ok", "alarm"]
 ProbeFn = Callable[[str, int, float], Awaitable[tuple[bool, str | None]]]
 NotifyFn = Callable[[list[int], str], Awaitable[None]]
@@ -46,6 +48,17 @@ WELCOME_TEXT = (
     "/status — узнать текущее состояние и статистику\n"
     "/stop — отписаться от уведомлений"
 )
+
+STOP_TEXT = (
+    "🔕 Вы отписались от уведомлений о состоянии электричества.\n"
+    "Чтобы снова получать уведомления, отправьте /start."
+)
+
+TELEGRAM_COMMANDS: list[dict[str, str]] = [
+    {"command": "start", "description": "Подписаться на уведомления и показать справку"},
+    {"command": "status", "description": "Показать текущее состояние электропитания"},
+    {"command": "stop", "description": "Отписаться от уведомлений"},
+]
 
 
 def _parse_int_env(name: str, default: int | None = None, *, required: bool = False) -> int | None:
@@ -72,10 +85,12 @@ def _parse_float_env(name: str, default: float) -> float:
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    max_bot_token: str
     camera_host: str
     camera_port: int
-    owner_chat_id: int | None = None
+    max_bot_token: str = ""
+    telegram_bot_token: str = ""
+    max_owner_chat_id: int | None = None
+    telegram_owner_chat_id: int | None = None
     check_interval: float = 45.0
     check_timeout: float = 7.0
     fail_threshold: int = 2
@@ -85,9 +100,12 @@ class Config:
 
     @classmethod
     def from_env(cls) -> Config:
-        token = os.environ.get("MAX_BOT_TOKEN", "").strip()
-        if not token:
-            raise ValueError("Не задана обязательная переменная окружения MAX_BOT_TOKEN")
+        max_token = os.environ.get("MAX_BOT_TOKEN", "").strip()
+        telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+        if not max_token and not telegram_token:
+            raise ValueError(
+                "Не задан ни один токен бота: укажите TELEGRAM_BOT_TOKEN и/или MAX_BOT_TOKEN"
+            )
 
         camera_host = os.environ.get("CAMERA_HOST", "").strip()
         if not camera_host:
@@ -98,7 +116,15 @@ class Config:
         if not 1 <= camera_port <= 65535:
             raise ValueError(f"CAMERA_PORT должен быть в диапазоне 1..65535, получено: {camera_port}")
 
-        owner_chat_id = _parse_int_env("OWNER_CHAT_ID", default=None, required=False)
+        legacy_owner_chat_id = _parse_int_env("OWNER_CHAT_ID", default=None, required=False)
+        max_owner_chat_id = _parse_int_env("MAX_OWNER_CHAT_ID", default=None, required=False)
+        telegram_owner_chat_id = _parse_int_env("TELEGRAM_OWNER_CHAT_ID", default=None, required=False)
+
+        if legacy_owner_chat_id is not None:
+            if max_owner_chat_id is None and max_token:
+                max_owner_chat_id = legacy_owner_chat_id
+            if telegram_owner_chat_id is None and telegram_token and not max_token:
+                telegram_owner_chat_id = legacy_owner_chat_id
 
         check_interval = _parse_float_env("CHECK_INTERVAL", 45.0)
         if check_interval <= 0:
@@ -134,10 +160,12 @@ class Config:
         state_file_raw = os.environ.get("STATE_FILE", "state.json").strip() or "state.json"
 
         return cls(
-            max_bot_token=token,
             camera_host=camera_host,
             camera_port=camera_port,
-            owner_chat_id=owner_chat_id,
+            max_bot_token=max_token,
+            telegram_bot_token=telegram_token,
+            max_owner_chat_id=max_owner_chat_id,
+            telegram_owner_chat_id=telegram_owner_chat_id,
             check_interval=check_interval,
             check_timeout=check_timeout,
             fail_threshold=fail_threshold,
@@ -166,13 +194,47 @@ def _format_iso_datetime(value: datetime | None) -> str | None:
     return value.isoformat()
 
 
+def _parse_subscribers(raw: Any, field_name: str) -> list[int]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError(f"Поле {field_name} должно быть списком")
+
+    subscribers: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"Некорректный ID подписчика в {field_name}: {item!r}")
+        if item not in seen:
+            seen.add(item)
+            subscribers.append(item)
+    return subscribers
+
+
+def _merge_unique_ids(*lists: list[int]) -> list[int]:
+    merged: list[int] = []
+    seen: set[int] = set()
+    for items in lists:
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return merged
+
+
 @dataclass(slots=True)
 class BotState:
     current_state: StateLiteral = "ok"
     last_alarm_time: datetime | None = None
     last_restore_time: datetime | None = None
     previous_alarm_time: datetime | None = None
-    subscribers: list[int] = field(default_factory=list)
+    max_subscribers: list[int] = field(default_factory=list)
+    telegram_subscribers: list[int] = field(default_factory=list)
+
+    def get_subscribers(self, platform: Platform) -> list[int]:
+        if platform == "max":
+            return self.max_subscribers
+        return self.telegram_subscribers
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -180,7 +242,8 @@ class BotState:
             "last_alarm_time": _format_iso_datetime(self.last_alarm_time),
             "last_restore_time": _format_iso_datetime(self.last_restore_time),
             "previous_alarm_time": _format_iso_datetime(self.previous_alarm_time),
-            "subscribers": list(self.subscribers),
+            "max_subscribers": list(self.max_subscribers),
+            "telegram_subscribers": list(self.telegram_subscribers),
         }
 
     @classmethod
@@ -192,18 +255,12 @@ class BotState:
         if current_state not in ("ok", "alarm"):
             raise ValueError(f"Недопустимое значение current_state: {current_state!r}")
 
-        raw_subscribers = data.get("subscribers", [])
-        if not isinstance(raw_subscribers, list):
-            raise ValueError("Поле subscribers должно быть списком")
-
-        subscribers: list[int] = []
-        seen: set[int] = set()
-        for item in raw_subscribers:
-            if isinstance(item, bool) or not isinstance(item, int):
-                raise ValueError(f"Некорректный ID подписчика в subscribers: {item!r}")
-            if item not in seen:
-                seen.add(item)
-                subscribers.append(item)
+        # Поддержка обратной совместимости со старым полем subscribers (относилось к MAX)
+        max_subs = _merge_unique_ids(
+            _parse_subscribers(data.get("max_subscribers"), "max_subscribers"),
+            _parse_subscribers(data.get("subscribers"), "subscribers"),
+        )
+        tg_subs = _parse_subscribers(data.get("telegram_subscribers"), "telegram_subscribers")
 
         return cls(
             current_state=current_state,
@@ -212,7 +269,8 @@ class BotState:
             previous_alarm_time=_parse_iso_datetime(
                 data.get("previous_alarm_time"), "previous_alarm_time"
             ),
-            subscribers=subscribers,
+            max_subscribers=max_subs,
+            telegram_subscribers=tg_subs,
         )
 
     def copy(self) -> BotState:
@@ -221,7 +279,8 @@ class BotState:
             last_alarm_time=self.last_alarm_time,
             last_restore_time=self.last_restore_time,
             previous_alarm_time=self.previous_alarm_time,
-            subscribers=list(self.subscribers),
+            max_subscribers=list(self.max_subscribers),
+            telegram_subscribers=list(self.telegram_subscribers),
         )
 
 
@@ -241,10 +300,11 @@ class StateStore:
             data = json.loads(raw_text)
             state = BotState.from_dict(data)
             logger.info(
-                "Загружено состояние из %s: state=%s, подписчиков=%d",
+                "Загружено состояние из %s: state=%s, подписчиков MAX=%d, Telegram=%d",
                 self.path,
                 state.current_state,
-                len(state.subscribers),
+                len(state.max_subscribers),
+                len(state.telegram_subscribers),
             )
             return state
         except Exception as exc:
@@ -381,7 +441,7 @@ class PowerMonitor:
         config: Config,
         store: StateStore,
         state: BotState,
-        notify: NotifyFn,
+        notifiers: Mapping[Platform, NotifyFn],
         *,
         probe: ProbeFn = check_tcp_port,
         clock: ClockFn | None = None,
@@ -389,28 +449,40 @@ class PowerMonitor:
         self.config = config
         self.store = store
         self.state = state
-        self.notify = notify
+        self.notifiers: dict[Platform, NotifyFn] = dict(notifiers)
         self.probe = probe
         self.clock: ClockFn = clock or (lambda: datetime.now(timezone.utc))
         self.lock = asyncio.Lock()
         self.consecutive_failures = 0
 
-    async def add_subscriber(self, chat_id: int) -> bool:
+    async def add_subscriber(self, platform: Platform, chat_id: int) -> bool:
         async with self.lock:
-            if chat_id in self.state.subscribers:
+            subscribers = self.state.get_subscribers(platform)
+            if chat_id in subscribers:
                 return False
-            self.state.subscribers.append(chat_id)
+            subscribers.append(chat_id)
             self.store.save(self.state)
-            logger.info("Добавлен подписчик chat_id=%s (всего: %d)", chat_id, len(self.state.subscribers))
+            logger.info(
+                "[%s] Добавлен подписчик chat_id=%s (всего: %d)",
+                platform.upper(),
+                chat_id,
+                len(subscribers),
+            )
             return True
 
-    async def remove_subscriber(self, chat_id: int) -> bool:
+    async def remove_subscriber(self, platform: Platform, chat_id: int) -> bool:
         async with self.lock:
-            if chat_id not in self.state.subscribers:
+            subscribers = self.state.get_subscribers(platform)
+            if chat_id not in subscribers:
                 return False
-            self.state.subscribers.remove(chat_id)
+            subscribers.remove(chat_id)
             self.store.save(self.state)
-            logger.info("Удалён подписчик chat_id=%s (всего: %d)", chat_id, len(self.state.subscribers))
+            logger.info(
+                "[%s] Удалён подписчик chat_id=%s (всего: %d)",
+                platform.upper(),
+                chat_id,
+                len(subscribers),
+            )
             return True
 
     async def get_status_text(self) -> str:
@@ -428,7 +500,7 @@ class PowerMonitor:
 
         transition: Literal["alarm", "restore"] | None = None
         message_text: str | None = None
-        recipients: list[int] = []
+        delivery_batches: list[tuple[Platform, NotifyFn, list[int]]] = []
 
         async with self.lock:
             if ok:
@@ -441,7 +513,6 @@ class PowerMonitor:
 
                     transition = "restore"
                     message_text = format_restore_message(now, alarm_time, self.config.timezone)
-                    recipients = list(self.state.subscribers)
                     logger.info(
                         "TCP %s:%d OK -> смена состояния: Тревога -> Норма",
                         self.config.camera_host,
@@ -475,17 +546,34 @@ class PowerMonitor:
 
                     transition = "alarm"
                     message_text = format_alarm_message(self.state, self.config.timezone)
-                    recipients = list(self.state.subscribers)
                     logger.warning(
                         "Смена состояния: Норма -> Тревога (достигнут порог %d)",
                         self.config.fail_threshold,
                     )
 
+            if message_text is not None:
+                for platform, notify_fn in self.notifiers.items():
+                    recipients = list(self.state.get_subscribers(platform))
+                    delivery_batches.append((platform, notify_fn, recipients))
+
         if message_text is not None:
-            if recipients:
-                await self.notify(recipients, message_text)
-            else:
-                logger.info("Событие %s зафиксировано, но список подписчиков пуст", transition)
+            for platform, notify_fn, recipients in delivery_batches:
+                if recipients:
+                    try:
+                        await notify_fn(recipients, message_text)
+                    except Exception as exc:
+                        logger.error(
+                            "[%s] Ошибка рассылки уведомления (%s): %s",
+                            platform.upper(),
+                            transition,
+                            exc,
+                        )
+                else:
+                    logger.info(
+                        "[%s] Событие %s зафиксировано, но список подписчиков пуст",
+                        platform.upper(),
+                        transition,
+                    )
 
         return transition
 
@@ -510,13 +598,148 @@ class PowerMonitor:
             await asyncio.sleep(self.config.check_interval)
 
 
-async def broadcast_message(bot: Bot, chat_ids: list[int], text: str) -> None:
+async def _broadcast(
+    sender: Callable[[int, str], Awaitable[Any]],
+    platform_label: str,
+    chat_ids: list[int],
+    text: str,
+) -> None:
     for chat_id in chat_ids:
         try:
-            await bot.send_message(chat_id=chat_id, text=text)
-            logger.info("Уведомление отправлено в chat_id=%s", chat_id)
+            await sender(chat_id, text)
+            logger.info("[%s] Уведомление отправлено в chat_id=%s", platform_label, chat_id)
         except Exception as exc:
-            logger.error("Не удалось отправить уведомление в chat_id=%s: %s", chat_id, exc)
+            logger.error(
+                "[%s] Не удалось отправить уведомление в chat_id=%s: %s",
+                platform_label,
+                chat_id,
+                exc,
+            )
+
+
+async def broadcast_message(bot: Bot, chat_ids: list[int], text: str) -> None:
+    await _broadcast(lambda cid, msg: bot.send_message(chat_id=cid, text=msg), "MAX", chat_ids, text)
+
+
+async def broadcast_telegram_message(bot: TelegramBot, chat_ids: list[int], text: str) -> None:
+    await _broadcast(bot.send_message, "Telegram", chat_ids, text)
+
+
+class TelegramApiError(RuntimeError):
+    """Ошибка вызова Telegram Bot API."""
+
+    def __init__(self, method: str, description: str, error_code: int | None = None) -> None:
+        self.method = method
+        self.description = description
+        self.error_code = error_code
+        code_part = f" [{error_code}]" if error_code is not None else ""
+        super().__init__(f"Telegram API {method}{code_part}: {description}")
+
+
+class TelegramBot:
+    """Лёгкий асинхронный клиент Telegram Bot API на базе aiohttp."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        api_base_url: str = "https://api.telegram.org",
+        session: aiohttp.ClientSession | None = None,
+    ) -> None:
+        self.token = token
+        self.api_base_url = api_base_url.rstrip("/")
+        self._session = session
+        self._owns_session = session is None
+        self.username: str | None = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+            self._owns_session = True
+        return self._session
+
+    async def close(self) -> None:
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+
+    async def _request(
+        self,
+        method: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout_seconds: float = 15.0,
+    ) -> Any:
+        session = await self._get_session()
+        url = f"{self.api_base_url}/bot{self.token}/{method}"
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with session.post(url, json=payload or {}, timeout=timeout) as resp:
+            try:
+                data = await resp.json(content_type=None)
+            except Exception as exc:
+                body = await resp.text()
+                raise TelegramApiError(
+                    method,
+                    f"некорректный JSON-ответ (HTTP {resp.status}): {body[:200]}",
+                    error_code=resp.status,
+                ) from exc
+
+        if not isinstance(data, dict) or not data.get("ok"):
+            description = (
+                str(data.get("description"))
+                if isinstance(data, dict) and data.get("description")
+                else "неизвестная ошибка API"
+            )
+            error_code = data.get("error_code") if isinstance(data, dict) else resp.status
+            raise TelegramApiError(
+                method,
+                description,
+                error_code=error_code if isinstance(error_code, int) else None,
+            )
+
+        return data.get("result")
+
+    async def get_me(self) -> dict[str, Any]:
+        result = await self._request("getMe")
+        if isinstance(result, dict):
+            username = result.get("username")
+            if isinstance(username, str) and username:
+                self.username = username
+            return result
+        return {}
+
+    async def delete_webhook(self, *, drop_pending_updates: bool = False) -> bool:
+        result = await self._request(
+            "deleteWebhook",
+            {"drop_pending_updates": drop_pending_updates},
+        )
+        return bool(result)
+
+    async def set_my_commands(self, commands: list[dict[str, str]]) -> bool:
+        result = await self._request("setMyCommands", {"commands": commands})
+        return bool(result)
+
+    async def send_message(self, chat_id: int, text: str) -> dict[str, Any]:
+        result = await self._request("sendMessage", {"chat_id": chat_id, "text": text})
+        return result if isinstance(result, dict) else {}
+
+    async def get_updates(
+        self,
+        *,
+        offset: int | None = None,
+        timeout: int = 30,
+    ) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "timeout": timeout,
+            "allowed_updates": ["message", "my_chat_member"],
+        }
+        if offset is not None:
+            payload["offset"] = offset
+        result = await self._request(
+            "getUpdates",
+            payload,
+            timeout_seconds=float(timeout) + 15.0,
+        )
+        return result if isinstance(result, list) else []
 
 
 def create_health_app() -> web.Application:
@@ -540,37 +763,37 @@ def create_dispatcher(monitor: PowerMonitor, bot: Bot) -> Dispatcher:
 
     @dp.bot_started()
     async def on_bot_started(event: BotStarted) -> None:
-        await monitor.add_subscriber(event.chat_id)
+        await monitor.add_subscriber("max", event.chat_id)
         try:
             await bot.send_message(chat_id=event.chat_id, text=WELCOME_TEXT)
         except Exception as exc:
-            logger.error("Ошибка отправки приветствия (bot_started) в chat_id=%s: %s", event.chat_id, exc)
+            logger.error("[MAX] Ошибка отправки приветствия (bot_started) в chat_id=%s: %s", event.chat_id, exc)
 
     @dp.bot_added()
     async def on_bot_added(event: BotAdded) -> None:
-        await monitor.add_subscriber(event.chat_id)
+        await monitor.add_subscriber("max", event.chat_id)
         try:
             await bot.send_message(chat_id=event.chat_id, text=WELCOME_TEXT)
         except Exception as exc:
-            logger.error("Ошибка отправки приветствия (bot_added) в chat_id=%s: %s", event.chat_id, exc)
+            logger.error("[MAX] Ошибка отправки приветствия (bot_added) в chat_id=%s: %s", event.chat_id, exc)
 
     @dp.bot_stopped()
     async def on_bot_stopped(event: BotStopped) -> None:
-        await monitor.remove_subscriber(event.chat_id)
+        await monitor.remove_subscriber("max", event.chat_id)
 
     @dp.bot_removed()
     async def on_bot_removed(event: BotRemoved) -> None:
-        await monitor.remove_subscriber(event.chat_id)
+        await monitor.remove_subscriber("max", event.chat_id)
 
     @dp.dialog_removed()
     async def on_dialog_removed(event: DialogRemoved) -> None:
-        await monitor.remove_subscriber(event.chat_id)
+        await monitor.remove_subscriber("max", event.chat_id)
 
     @dp.message_created(CommandStart())
     async def on_cmd_start(event: MessageCreated) -> None:
         chat_id = await _extract_message_chat_id(event)
         if chat_id is not None:
-            await monitor.add_subscriber(chat_id)
+            await monitor.add_subscriber("max", chat_id)
         await event.message.answer(WELCOME_TEXT)
 
     @dp.message_created(Command("status"))
@@ -582,13 +805,123 @@ def create_dispatcher(monitor: PowerMonitor, bot: Bot) -> Dispatcher:
     async def on_cmd_stop(event: MessageCreated) -> None:
         chat_id = await _extract_message_chat_id(event)
         if chat_id is not None:
-            await monitor.remove_subscriber(chat_id)
-        await event.message.answer(
-            "🔕 Вы отписались от уведомлений о состоянии электричества.\n"
-            "Чтобы снова получать уведомления, отправьте /start."
-        )
+            await monitor.remove_subscriber("max", chat_id)
+        await event.message.answer(STOP_TEXT)
 
     return dp
+
+
+def _extract_telegram_command(text: str, bot_username: str | None) -> str | None:
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return None
+    token = stripped.split(maxsplit=1)[0]
+    if "@" in token:
+        cmd_part, mention = token.split("@", 1)
+        if bot_username and mention.lower() != bot_username.lower():
+            return None
+        return cmd_part.lower()
+    return token.lower()
+
+
+async def _safe_send_telegram(
+    tg_bot: TelegramBot,
+    chat_id: int,
+    text: str,
+    context: str,
+) -> None:
+    try:
+        await tg_bot.send_message(chat_id=chat_id, text=text)
+    except Exception as exc:
+        logger.error("[Telegram] Ошибка отправки (%s) в chat_id=%s: %s", context, chat_id, exc)
+
+
+async def handle_telegram_update(
+    update: dict[str, Any],
+    monitor: PowerMonitor,
+    tg_bot: TelegramBot,
+) -> None:
+    message = update.get("message")
+    if isinstance(message, dict):
+        chat = message.get("chat")
+        text = message.get("text")
+        chat_id = chat.get("id") if isinstance(chat, dict) else None
+        if isinstance(chat_id, int) and not isinstance(chat_id, bool) and isinstance(text, str):
+            cmd = _extract_telegram_command(text, tg_bot.username)
+            if cmd == "/start":
+                await monitor.add_subscriber("telegram", chat_id)
+                await _safe_send_telegram(tg_bot, chat_id, WELCOME_TEXT, "ответ на /start")
+            elif cmd == "/status":
+                status_text = await monitor.get_status_text()
+                await _safe_send_telegram(tg_bot, chat_id, status_text, "ответ на /status")
+            elif cmd == "/stop":
+                await monitor.remove_subscriber("telegram", chat_id)
+                await _safe_send_telegram(tg_bot, chat_id, STOP_TEXT, "ответ на /stop")
+
+    member_update = update.get("my_chat_member")
+    if isinstance(member_update, dict):
+        chat = member_update.get("chat")
+        chat_id = chat.get("id") if isinstance(chat, dict) else None
+        chat_type = chat.get("type") if isinstance(chat, dict) else None
+        old_member = member_update.get("old_chat_member")
+        new_member = member_update.get("new_chat_member")
+        old_status = old_member.get("status") if isinstance(old_member, dict) else None
+        new_status = new_member.get("status") if isinstance(new_member, dict) else None
+        if isinstance(chat_id, int) and not isinstance(chat_id, bool):
+            if new_status in ("kicked", "left"):
+                await monitor.remove_subscriber("telegram", chat_id)
+            elif new_status in ("member", "administrator"):
+                await monitor.add_subscriber("telegram", chat_id)
+                if chat_type in ("group", "supergroup") and old_status in (
+                    "left",
+                    "kicked",
+                    "restricted",
+                    None,
+                ):
+                    await _safe_send_telegram(
+                        tg_bot,
+                        chat_id,
+                        WELCOME_TEXT,
+                        "приветствие при добавлении в группу",
+                    )
+
+
+async def run_telegram_polling(
+    tg_bot: TelegramBot,
+    monitor: PowerMonitor,
+    stop_event: asyncio.Event,
+    *,
+    poll_timeout: int = 30,
+    retry_delay: float = 5.0,
+) -> None:
+    offset: int | None = None
+    logger.info("Запуск Telegram Long Polling...")
+    while not stop_event.is_set():
+        try:
+            updates = await tg_bot.get_updates(offset=offset, timeout=poll_timeout)
+            for update in updates:
+                update_id = update.get("update_id")
+                try:
+                    await handle_telegram_update(update, monitor, tg_bot)
+                except Exception as exc:
+                    logger.exception("[Telegram] Ошибка обработки update_id=%s: %s", update_id, exc)
+                if isinstance(update_id, int) and not isinstance(update_id, bool):
+                    offset = update_id + 1
+        except asyncio.CancelledError:
+            logger.info("Telegram Long Polling остановлен")
+            raise
+        except TelegramApiError as exc:
+            if exc.error_code in (401, 404):
+                logger.error("[Telegram] Критическая ошибка авторизации: %s", exc)
+                raise
+            logger.warning("[Telegram] Ошибка API при polling: %s. Повтор через %s с", exc, retry_delay)
+            await asyncio.sleep(retry_delay)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning("[Telegram] Сетевая ошибка при polling: %s. Повтор через %s с", exc, retry_delay)
+            await asyncio.sleep(retry_delay)
+        except Exception as exc:
+            logger.exception("[Telegram] Неожиданная ошибка при polling: %s. Повтор через %s с", exc, retry_delay)
+            await asyncio.sleep(retry_delay)
 
 
 def setup_logging() -> None:
@@ -601,14 +934,53 @@ def setup_logging() -> None:
     )
 
 
+async def _send_startup_notification(
+    platform_label: str,
+    owner_chat_id: int | None,
+    sender: Callable[[int, str], Awaitable[Any]],
+) -> None:
+    if owner_chat_id is None:
+        return
+    try:
+        await sender(owner_chat_id, "Бот запущен")
+        logger.info("[%s] Отправлено сервисное уведомление о запуске владельцу %s", platform_label, owner_chat_id)
+    except Exception as exc:
+        logger.warning(
+            "[%s] Не удалось отправить уведомление «Бот запущен» владельцу %s: %s",
+            platform_label,
+            owner_chat_id,
+            exc,
+        )
+
+
 async def run_bot(config: Config) -> None:
     store = StateStore(config.state_file)
     state = store.load()
 
-    if config.owner_chat_id is not None and config.owner_chat_id not in state.subscribers:
-        state.subscribers.append(config.owner_chat_id)
+    state_dirty = False
+    if (
+        config.max_bot_token
+        and config.max_owner_chat_id is not None
+        and config.max_owner_chat_id not in state.max_subscribers
+    ):
+        state.max_subscribers.append(config.max_owner_chat_id)
+        state_dirty = True
+        logger.info("[MAX] Владелец MAX_OWNER_CHAT_ID=%s добавлен в список подписчиков", config.max_owner_chat_id)
+
+    if (
+        config.telegram_bot_token
+        and config.telegram_owner_chat_id is not None
+        and config.telegram_owner_chat_id not in state.telegram_subscribers
+    ):
+        state.telegram_subscribers.append(config.telegram_owner_chat_id)
+        state_dirty = True
+        logger.info(
+            "[Telegram] Владелец TELEGRAM_OWNER_CHAT_ID=%s добавлен в список подписчиков",
+            config.telegram_owner_chat_id,
+        )
+
+    if state_dirty:
         store.save(state)
-        logger.info("Владелец OWNER_CHAT_ID=%s добавлен в список подписчиков", config.owner_chat_id)
 
     health_app = create_health_app()
     runner = web.AppRunner(health_app)
@@ -617,64 +989,121 @@ async def run_bot(config: Config) -> None:
     await site.start()
     logger.info("HTTP health-check сервер запущен на 0.0.0.0:%d/health", config.health_port)
 
-    bot = Bot(token=config.max_bot_token)
-    dp = create_dispatcher(
-        monitor := PowerMonitor(
-            config=config,
-            store=store,
-            state=state,
-            notify=lambda chat_ids, text: broadcast_message(bot, chat_ids, text),
-        ),
-        bot,
+    max_bot: Bot | None = Bot(token=config.max_bot_token) if config.max_bot_token else None
+    tg_bot: TelegramBot | None = (
+        TelegramBot(token=config.telegram_bot_token) if config.telegram_bot_token else None
     )
+
+    notifiers: dict[Platform, NotifyFn] = {}
+    if max_bot is not None:
+        notifiers["max"] = lambda chat_ids, text, b=max_bot: broadcast_message(b, chat_ids, text)
+    if tg_bot is not None:
+        notifiers["telegram"] = lambda chat_ids, text, b=tg_bot: broadcast_telegram_message(b, chat_ids, text)
+
+    monitor = PowerMonitor(
+        config=config,
+        store=store,
+        state=state,
+        notifiers=notifiers,
+    )
+
+    dp: Dispatcher | None = create_dispatcher(monitor, max_bot) if max_bot is not None else None
+    stop_event = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    def request_stop() -> None:
+        stop_event.set()
+        if dp is not None and dp.polling:
+            asyncio.create_task(dp.stop_polling())
+        for task in tasks:
+            if task.get_name() in ("telegram_polling", "power_monitor") and not task.done():
+                task.cancel()
 
     loop = asyncio.get_running_loop()
     for sig_name in ("SIGINT", "SIGTERM"):
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             with suppress(NotImplementedError):
-                loop.add_signal_handler(sig, lambda: asyncio.create_task(dp.stop_polling()))
+                loop.add_signal_handler(sig, request_stop)
 
-    monitor_task: asyncio.Task[None] | None = None
     try:
-        try:
-            await bot.delete_webhook()
-        except Exception as exc:
-            logger.warning("Не удалось проверить/удалить активный webhook перед Long Polling: %s", exc)
-
-        try:
-            await bot.set_my_commands(
-                BotCommand(name="start", description="Подписаться на уведомления и показать справку"),
-                BotCommand(name="status", description="Показать текущее состояние электропитания"),
-                BotCommand(name="stop", description="Отписаться от уведомлений"),
-            )
-        except Exception as exc:
-            logger.warning("Не удалось зарегистрировать команды бота: %s", exc)
-
-        if config.owner_chat_id is not None:
+        if max_bot is not None and dp is not None:
             try:
-                await bot.send_message(chat_id=config.owner_chat_id, text="Бот запущен")
-                logger.info("Отправлено сервисное уведомление о запуске владельцу %s", config.owner_chat_id)
+                await max_bot.delete_webhook()
             except Exception as exc:
-                logger.warning(
-                    "Не удалось отправить уведомление «Бот запущен» владельцу %s: %s",
-                    config.owner_chat_id,
-                    exc,
-                )
+                logger.warning("[MAX] Не удалось проверить/удалить активный webhook перед Long Polling: %s", exc)
 
-        monitor_task = asyncio.create_task(monitor.run_forever(), name="power_monitor")
-        logger.info("Запуск MAX Long Polling...")
-        await dp.start_polling(bot)
+            try:
+                await max_bot.set_my_commands(
+                    BotCommand(name="start", description="Подписаться на уведомления и показать справку"),
+                    BotCommand(name="status", description="Показать текущее состояние электропитания"),
+                    BotCommand(name="stop", description="Отписаться от уведомлений"),
+                )
+            except Exception as exc:
+                logger.warning("[MAX] Не удалось зарегистрировать команды бота: %s", exc)
+
+            await _send_startup_notification(
+                "MAX",
+                config.max_owner_chat_id,
+                lambda cid, txt, b=max_bot: b.send_message(chat_id=cid, text=txt),
+            )
+
+        if tg_bot is not None:
+            try:
+                me = await tg_bot.get_me()
+                logger.info("[Telegram] Авторизован бот @%s", me.get("username", "unknown"))
+            except Exception as exc:
+                logger.warning("[Telegram] Не удалось получить информацию о боте (getMe): %s", exc)
+
+            try:
+                await tg_bot.delete_webhook()
+            except Exception as exc:
+                logger.warning("[Telegram] Не удалось проверить/удалить активный webhook перед Long Polling: %s", exc)
+
+            try:
+                await tg_bot.set_my_commands(TELEGRAM_COMMANDS)
+            except Exception as exc:
+                logger.warning("[Telegram] Не удалось зарегистрировать команды бота: %s", exc)
+
+            await _send_startup_notification(
+                "Telegram",
+                config.telegram_owner_chat_id,
+                lambda cid, txt, b=tg_bot: b.send_message(chat_id=cid, text=txt),
+            )
+
+        tasks.append(asyncio.create_task(monitor.run_forever(), name="power_monitor"))
+        if max_bot is not None and dp is not None:
+            logger.info("Запуск MAX Long Polling...")
+            tasks.append(asyncio.create_task(dp.start_polling(max_bot), name="max_polling"))
+        if tg_bot is not None:
+            tasks.append(
+                asyncio.create_task(
+                    run_telegram_polling(tg_bot, monitor, stop_event),
+                    name="telegram_polling",
+                )
+            )
+
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    raise exc
     finally:
-        if monitor_task is not None and not monitor_task.done():
-            monitor_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await monitor_task
-        if dp.polling:
+        stop_event.set()
+        if dp is not None and dp.polling:
             with suppress(Exception):
                 await dp.stop_polling()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await runner.cleanup()
-        await bot.close_session()
+        if max_bot is not None:
+            await max_bot.close_session()
+        if tg_bot is not None:
+            await tg_bot.close()
         logger.info("Работа бота корректно завершена")
 
 
