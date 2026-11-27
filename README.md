@@ -17,6 +17,9 @@
 PowerWatch/
 ├── bot.py              # Основной код (мониторинг TCP + MAX Long Polling + HTTP /health)
 ├── requirements.txt    # Зависимости (maxapi, aiohttp, tzdata)
+├── Dockerfile          # Образ Docker (Python 3.12-slim + HEALTHCHECK)
+├── docker-compose.yml  # Конфигурация Docker Compose с persistent volume для state.json
+├── .dockerignore
 ├── .env.example        # Пример переменных окружения
 ├── .gitignore
 ├── tests/
@@ -68,6 +71,41 @@ pytest -v
 ```bash
 # Задайте переменные окружения из .env.example
 python bot.py
+```
+
+## Запуск на VPS с Docker (Docker Compose)
+
+1. Подключитесь к VPS по SSH и клонируйте репозиторий:
+
+```bash
+git clone https://github.com/egladkov/PowerWatch.git
+cd PowerWatch
+```
+
+2. Создайте `.env` из примера и заполните `MAX_BOT_TOKEN`, `CAMERA_HOST`, `CAMERA_PORT` (и при необходимости `OWNER_CHAT_ID`, `TIMEZONE` и др.):
+
+```bash
+cp .env.example .env
+nano .env
+```
+
+3. Запустите контейнер (история и подписчики сохраняются в Docker-томе `powerwatch_data`):
+
+```bash
+docker compose up -d --build
+```
+
+4. Проверьте статус и логи:
+
+```bash
+docker compose ps
+docker compose logs -f powerwatch
+```
+
+Обновление после изменений в репозитории:
+
+```bash
+git pull && docker compose up -d --build
 ```
 
 ## Развёртывание на Timeweb Cloud App Platform

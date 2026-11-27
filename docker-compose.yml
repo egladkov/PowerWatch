@@ -1,0 +1,19 @@
+services:
+  powerwatch:
+    build: .
+    container_name: powerwatch
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      STATE_FILE: /app/data/state.json
+    volumes:
+      - powerwatch_data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  powerwatch_data:

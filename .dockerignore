@@ -1,0 +1,10 @@
+.venv/
+.git/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.env
+state.json
+state.json.*
+data/
+tests/

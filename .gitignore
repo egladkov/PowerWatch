@@ -5,3 +5,4 @@ __pycache__/
 .env
 state.json
 state.json.*
+data/
